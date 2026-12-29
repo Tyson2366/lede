@@ -1,4 +1,4 @@
-name: Build ZTE ZX279133 (F7005MV3 + HX5-FM1Pro)
+name: Build ZTE F7005MV3 + cmdc_hx5-fm1pro
 
 on:
   workflow_dispatch:
@@ -56,8 +56,8 @@ jobs:
             CONFIG_TARGET_zte_zx279133=y
             CONFIG_TARGET_MULTI_PROFILE=y
             CONFIG_TARGET_PER_DEVICE_ROOTFS=y
-            CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
-            CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-fm1pro=y
+            CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3=y
+            CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-fm1pro=y
             CONFIG_TARGET_ROOTFS_INITRAMFS=y
             CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
             CONFIG_TARGET_ROOTFS_SQUASHFS=y
@@ -88,6 +88,8 @@ jobs:
           )
           printf '%s\n' "${options[@]}" > .config
           make defconfig
+
+          # Every requested option must survive defconfig, otherwise abort early.
           for option in "${options[@]}"; do
             grep -Fx "$option" .config
           done
@@ -101,7 +103,7 @@ jobs:
           test "$(wc -l < zte-devices.txt)" -eq 2
           for device in $(cat zte-devices.txt); do
             grep -rqE "^TARGET_DEVICES \+= ${device}$" target/linux/zte/image || {
-              echo "::error::device ${device} not declared in target/linux/zte/image"
+              echo "::error::device ${device} is not declared in target/linux/zte/image"
               exit 1
             }
           done
@@ -203,7 +205,7 @@ jobs:
       - name: Stage verified release assets
         uses: actions/upload-artifact@v7
         with:
-          name: lede-zte-two-profiles
+          name: lede-zte-f7005mv3-hx5fm1pro
           path: firmware/
           if-no-files-found: error
           overwrite: true
@@ -230,7 +232,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: lede-zte-two-profiles
+          name: lede-zte-f7005mv3-hx5fm1pro
           path: firmware
 
       - name: Create GitHub Release
@@ -243,17 +245,20 @@ jobs:
           test "$(cat source-revision.txt)" = "$GITHUB_SHA"
           version="$(date +%Y.%m.%d)-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          LEDE firmware for ZTE ZX279133 / ZX279132 — ZXHN F7005MV3 and CMDC HX5-FM1Pro only.
+          LEDE firmware for ZTE ZXHN F7005MV3 and CMDC HX5-FM1Pro only.
 
           - Commit ${GITHUB_SHA}
           - $(wc -l < zte-devices.txt) device profiles with independent root filesystems
           - $(jq '[.profiles[].images[]] | length' profiles.json) firmware images
           - Packages: ssr-plus(xray) / openclash / ksmbd / vsftpd / openvpn-server / vlmcsd /
             ramfree / zte-iptv / zmesh / prplmesh + zh-cn LuCI
-          - HX5-FM1Pro image is the Syzygy prod-single-104 layout — install Syzygy U-Boot first,
-            never cross-flash with the OEM zte_hx5_fm1pro layout.
+
+          zte_f7005mv3: standard OpenWrt raw kernel + shared linux,ubi layout, 16 MiB kernel slot.
+          cmdc_hx5-fm1pro: Syzygy M6.17-OPEN prod-single-104, 12 MiB kernel + 104 MiB rootfs UBI +
+          125 MiB rootfs_data. Requires Syzygy U-Boot. Never cross-flash with zte_hx5_fm1pro
+          (OEM BootWeb, 40 MiB kernel + 192 MiB ubi) or zte_g7615.
           EOF
-          gh release create "zte-two-$version" \
+          gh release create "zte-f7005mv3-hx5fm1pro-$version" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "LEDE ZTE F7005MV3 + HX5-FM1Pro $version" \
             --notes-file "$RUNNER_TEMP/notes.md" ./*
