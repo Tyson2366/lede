@@ -16,13 +16,18 @@ defaults:
 
 jobs:
   build:
-    name: Build two ZTE profiles with separate root filesystems
+    name: Build ${{ matrix.profile }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - zte_f7005mv3
+          - cmdc_hx5-fm1pro
     steps:
       - uses: actions/checkout@v7
         with:
-          # scripts/getver.sh counts commits from LEDE's base revision.
           fetch-depth: 0
           persist-credentials: false
 
@@ -49,17 +54,16 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure the two profiles
+      - name: Configure ${{ matrix.profile }}
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
           options=(
             CONFIG_TARGET_zte=y
             CONFIG_TARGET_zte_zx279133=y
-            CONFIG_TARGET_MULTI_PROFILE=y
-            CONFIG_TARGET_PER_DEVICE_ROOTFS=y
-            CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3=y
-            CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-fm1pro=y
+            CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${PROFILE}=y
+            CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
             CONFIG_TARGET_ROOTFS_INITRAMFS=y
-            CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
             CONFIG_TARGET_ROOTFS_SQUASHFS=y
             CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
             CONFIG_USE_APK=y
@@ -71,7 +75,6 @@ jobs:
             CONFIG_PACKAGE_xray-core=y
             CONFIG_PACKAGE_luci-app-vsftpd=y
             CONFIG_PACKAGE_luci-app-ksmbd=y
-            CONFIG_PACKAGE_luci-app-openvpn-server=y
             CONFIG_PACKAGE_luci-app-vlmcsd=y
             CONFIG_PACKAGE_luci-app-ramfree=y
             CONFIG_PACKAGE_luci-app-zte-iptv=y
@@ -97,18 +100,26 @@ jobs:
             feeds/luci/modules/luci-base/root/etc/config/luci
 
           export LC_ALL=C
-          printf '%s\n' cmdc_hx5-fm1pro zte_f7005mv3 | sort > zte-devices.txt
-          test "$(wc -l < zte-devices.txt)" -eq 2
-          sed -n 's/^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_\(.*\)=y$/\1/p' .config |
-            sort | tee selected-devices.txt | diff -u zte-devices.txt - \
-            || echo "::warning::.config 里选中的机型与预期不一致，见上方 diff"
+          SELECTED=$(sed -n 's/^CONFIG_TARGET_\(DEVICE_\)\?zte_zx279133_DEVICE_\(.*\)=y$/\2/p' .config \
+                     | sort -u | tr '\n' ' ')
+          echo "已选机型：${SELECTED:-（无）}"
+          [ "$(echo $SELECTED)" = "$PROFILE" ] || {
+            echo "::error::期望只选 $PROFILE，实际：${SELECTED:-无}"
+            exit 1
+          }
+
+          grep -oE '^CONFIG_PACKAGE_[^=]+=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u > selected-packages.txt
+          echo "== 选中包数：$(wc -l < selected-packages.txt) =="
 
       - name: Cache source downloads
         uses: actions/cache@v6
         with:
           path: dl
-          key: lede-zte-two-downloads-${{ github.sha }}
-          restore-keys: lede-zte-two-downloads-
+          key: lede-zte-dl-${{ matrix.profile }}-${{ github.sha }}
+          restore-keys: |
+            lede-zte-dl-${{ matrix.profile }}-
+            lede-zte-dl-
 
       - name: Prepare build tools and download sources
         uses: ./.github/actions/prepare-build
@@ -116,12 +127,9 @@ jobs:
           cache-toolchain: 'true'
 
       - name: Build firmware
-        env:
-          ROOTFS_KEY: 'mkfs_packages_id=$(DEVICE_NAME)'
         run: |
-          make -j24 -l"$(($(nproc) + 2))" CONFIG_BUILD_LOG=y "$ROOTFS_KEY" || make -j1 V=s "$ROOTFS_KEY"
+          make -j24 -l"$(($(nproc) + 2))" CONFIG_BUILD_LOG=y || make -j1 V=s
 
-      # ---- 先把固件收走上传，保证无论后面的校验怎么写都能拿到包 ----
       - name: Collect firmware images
         run: |
           set -uo pipefail
@@ -129,90 +137,43 @@ jobs:
           mkdir -p firmware
           shopt -s nullglob
           found=0
-          for f in "$images"/*.bin "$images"/*.itb "$images"/*.manifest; do
+          for f in "$images"/*.bin "$images"/*.itb; do
             echo "collect $f"
             cp "$f" firmware/ && found=$((found+1))
           done
           for meta in profiles.json config.buildinfo feeds.buildinfo version.buildinfo sha256sums; do
             [ -f "$images/$meta" ] && cp "$images/$meta" firmware/
           done
-          cp zte-devices.txt firmware/ 2>/dev/null || true
+          cp selected-packages.txt firmware/ 2>/dev/null || true
           git rev-parse HEAD > firmware/source-revision.txt
           echo "共收集 $found 个镜像"
           ls -lh firmware/
           (cd firmware && sha256sum ./* > sha256sums.collected)
 
+          echo "== 关键插件是否进固件（看 .config 是否选中）=="
+          for pkg in luci-app-openclash luci-app-ssr-plus xray-core luci-app-vsftpd \
+                     luci-app-ksmbd luci-app-vlmcsd luci-app-ramfree luci-app-zte-iptv \
+                     luci-app-zmesh prplmesh prplmesh-helper; do
+            grep -qx "$pkg" selected-packages.txt && echo "  OK   $pkg" || echo "  MISS $pkg"
+          done
+
       - name: Stage firmware artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: lede-zte-f7005mv3-hx5fm1pro
+          name: lede-zte-${{ matrix.profile }}
           path: firmware/
           if-no-files-found: error
           overwrite: true
           retention-days: 7
 
-      # ---- 校验降级为提示，不再阻断 ----
-      - name: Verify images and collect per-device manifests
-        continue-on-error: true
-        run: |
-          set -uo pipefail
-          export LC_ALL=C
-          images=bin/targets/zte/zx279133
-          echo "== profiles.json =="
-          jq -r '.profiles | keys[]' "$images/profiles.json" || true
-          echo "== 期望机型 =="
-          cat zte-devices.txt
-          echo "== 镜像清单 =="
-          jq -r '.profiles[].images[].name' "$images/profiles.json" 2>/dev/null || ls -1 "$images"/*.bin "$images"/*.itb || true
-
-          kernels=(build_dir/target-*/linux-zte_zx279133)
-          echo "== kernel 构建目录数：${#kernels[@]} =="
-          [ "${#kernels[@]}" -eq 1 ] || echo "::warning::kernel 构建目录数量异常"
-          kernel="${kernels[0]:-}"
-
-          if [ -d "$images" ] && [ -f "$images/sha256sums" ]; then
-            (cd "$images" && sha256sum -c sha256sums) || echo "::warning::镜像校验有不匹配项"
-          fi
-
-          while read -r device; do
-            echo "---- $device ----"
-            prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json" 2>/dev/null) \
-              || { echo "::warning::$device 不在 profiles.json 中"; continue; }
-            echo "prefix=$prefix"
-            [ -n "$kernel" ] && {
-              root="$kernel/target-dir-$device"
-              if [ -s "$root/lib/apk/db/installed" ]; then
-                echo "per-device rootfs: OK"
-                staging_dir/host/bin/apk --root "$root" --no-logfile list --quiet \
-                  --manifest --no-network --repositories-file /dev/null |
-                  sort | sed 's/ / - /' > "firmware/$prefix.manifest"
-                for pkg in luci-app-ssr-plus xray-core luci-app-openclash luci-app-ksmbd ksmbd-server \
-                           luci-app-vsftpd luci-app-openvpn-server luci-app-vlmcsd luci-app-ramfree \
-                           luci-app-zte-iptv luci-app-zmesh prplmesh prplmesh-helper; do
-                  grep -q "^$pkg - " "firmware/$prefix.manifest" \
-                    && echo "  OK   $pkg" \
-                    || echo "  MISS $pkg"
-                done
-              else
-                echo "::warning::$root 不存在，跳过 manifest"
-              fi
-              [ -s "$kernel/zte-initrd.$device.cpio" ] \
-                && echo "per-device initrd: OK" \
-                || echo "::warning::zte-initrd.$device.cpio 缺失"
-            }
-          done < zte-devices.txt
-
-          echo "校验步骤结束（失败也不会中断流程）"
-
       - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: zte-two-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
+          name: zte-diagnostics-${{ matrix.profile }}-${{ github.run_number }}.${{ github.run_attempt }}
           path: |
-            zte-devices.txt
-            selected-devices.txt
             .config
+            selected-packages.txt
             logs/
           include-hidden-files: true
           if-no-files-found: warn
@@ -227,8 +188,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: lede-zte-f7005mv3-hx5fm1pro
+          pattern: lede-zte-*
           path: firmware
+          merge-multiple: true
 
       - name: Create GitHub Release
         env:
