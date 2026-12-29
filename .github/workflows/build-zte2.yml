@@ -18,7 +18,7 @@ jobs:
   build:
     name: Build ${{ matrix.profile }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -70,7 +70,13 @@ jobs:
             CONFIG_LUCI_LANG_zh_Hans=y
             CONFIG_PACKAGE_default-settings=y
             CONFIG_PACKAGE_autocore-arm=y
-            CONFIG_PACKAGE_luci-app-openclash=y
+            CONFIG_PACKAGE_luci-app-homeproxy=y
+            CONFIG_PACKAGE_luci-i18n-homeproxy-zh-cn=y
+            CONFIG_PACKAGE_sing-box=y
+            CONFIG_PACKAGE_kmod-nft-tproxy=y
+            CONFIG_PACKAGE_kmod-inet-diag=y
+            CONFIG_PACKAGE_kmod-netlink-diag=y
+            CONFIG_PACKAGE_ucode-mod-digest=y
             CONFIG_PACKAGE_luci-app-ssr-plus=y
             CONFIG_PACKAGE_xray-core=y
             CONFIG_PACKAGE_luci-app-vsftpd=y
@@ -89,12 +95,52 @@ jobs:
             CONFIG_PACKAGE_luci-app-firewall=y
             CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
           )
+
+          # clash 相关一律不选（mihomo 内核不再随固件编译）
+          excluded=(
+            CONFIG_PACKAGE_luci-app-openclash
+            CONFIG_PACKAGE_luci-app-nikki
+            CONFIG_PACKAGE_mihomo
+            CONFIG_PACKAGE_mihomo-alpha
+          )
+
           printf '%s\n' "${options[@]}" > .config
+          for symbol in "${excluded[@]}"; do
+            echo "# $symbol is not set" >> .config
+          done
+
           make defconfig
 
           for option in "${options[@]}"; do
             grep -Fx "$option" .config || echo "::warning::$option 未生效"
           done
+
+          echo '== clash 排除结果 =='
+          for symbol in "${excluded[@]}"; do
+            if grep -qE "^$symbol=y$" .config; then
+              echo "::error::$symbol 仍被选中"
+              exit 1
+            elif grep -qxF "# $symbol is not set" .config; then
+              echo "  OK   $symbol 已关闭"
+            else
+              echo "  SKIP $symbol 本仓库无此符号"
+            fi
+          done
+
+          echo '== homeproxy 关键依赖必须生效 =='
+          for symbol in CONFIG_PACKAGE_luci-app-homeproxy CONFIG_PACKAGE_sing-box \
+                        CONFIG_PACKAGE_firewall4 CONFIG_PACKAGE_kmod-nft-tproxy; do
+            if grep -qE "^$symbol=y$" .config; then
+              echo "  OK   $symbol"
+            else
+              echo "::error::$symbol 未生效，homeproxy 无法运行"
+              exit 1
+            fi
+          done
+
+          echo '== 版本信息（仅打印）=='
+          grep -E '^(PKG_VERSION|PKG_RELEASE)' feeds/packages/net/sing-box/Makefile 2>/dev/null || echo 'sing-box 包未找到'
+          grep -E '^PKG_VERSION' feeds/packages/lang/golang/Makefile 2>/dev/null || echo 'golang 包未找到'
 
           sed -i -E 's/^([[:space:]]*option[[:space:]]+lang[[:space:]]+).*/\1zh_cn/' \
             feeds/luci/modules/luci-base/root/etc/config/luci
@@ -151,10 +197,21 @@ jobs:
           (cd firmware && sha256sum ./* > sha256sums.collected)
 
           echo "== 关键插件是否进固件（看 .config 是否选中）=="
-          for pkg in luci-app-openclash luci-app-ssr-plus xray-core luci-app-vsftpd \
-                     luci-app-ksmbd luci-app-vlmcsd luci-app-ramfree luci-app-zte-iptv \
-                     luci-app-zmesh prplmesh prplmesh-helper; do
+          for pkg in luci-app-homeproxy luci-i18n-homeproxy-zh-cn sing-box \
+                     luci-app-ssr-plus xray-core luci-app-vsftpd luci-app-ksmbd \
+                     luci-app-vlmcsd luci-app-ramfree luci-app-zte-iptv \
+                     luci-app-zmesh prplmesh prplmesh-helper \
+                     kmod-nft-tproxy; do
             grep -qx "$pkg" selected-packages.txt && echo "  OK   $pkg" || echo "  MISS $pkg"
+          done
+
+          echo "== 应被排除（clash 系）=="
+          for pkg in luci-app-openclash luci-app-nikki mihomo; do
+            if grep -qx "$pkg" selected-packages.txt; then
+              echo "  BAD  $pkg 仍在选中列表"
+            else
+              echo "  OK   $pkg 未选中"
+            fi
           done
 
       - name: Stage firmware artifacts
@@ -205,6 +262,8 @@ jobs:
 
           - Commit ${GITHUB_SHA}
           - Images: $(ls -1 *.bin *.itb 2>/dev/null | tr '\n' ' ')
+
+          Proxy stack: luci-app-homeproxy + sing-box (no clash / mihomo), luci-app-ssr-plus + xray-core.
 
           zte_f7005mv3: raw kernel + shared linux,ubi, 16 MiB kernel slot.
           cmdc_hx5-fm1pro: Syzygy M6.17-OPEN prod-single-104 (12 MiB kernel + 104 MiB rootfs UBI +
