@@ -58,13 +58,13 @@ jobs:
         env:
           PROFILE: ${{ matrix.profile }}
         run: |
-          # ---- 外观定制：主机名 Lucky / 发行名 ZWRT / 目标平台标签 ----
+          # ---- 外观定制：主机名 Lucky / 发行名 ZWRT / HX5 目标平台显示 ----
           python3 - <<'PY'
           import os, pathlib, re
 
           profile = os.environ["PROFILE"]
 
-          # 1) 发行名（LEDE 硬编码在这两个 echo 里，不受 CONFIG_VERSION_DIST 影响）
+          # 1) 主机名 + 发行名（LEDE 是硬编码在这两个 echo 里的，不受 CONFIG_VERSION_DIST 影响）
           ds = pathlib.Path("package/lean/default-settings/files/zzz-default-settings")
           s = ds.read_text()
           s = s.replace(
@@ -75,18 +75,39 @@ jobs:
           s = s.replace('"LEDE R@BUILD_DATE@"', '"ZWRT R@BUILD_DATE@"')
           ds.write_text(s)
 
-          # 2) 目标平台显示值：CMDC HX5-FM1Pro 改成 zte/zx279132
-          target_label = "zte/zx279133"
+          # 2) 目标平台显示值：CMDC HX5-FM1Pro 在 LuCI 概览里显示 zte/zx279132
+          #    ★ 绝对不要改 package/base-files/files/etc/openwrt_release 的 DISTRIB_TARGET
+          #      luci-base(ucode) 里 zx279133_build = /etc/openwrt_release 含 DISTRIB_TARGET='zte/zx279133'
+          #      它同时控制 getCPUUsage 里的 NPU/SW flows 和 getFeatures 的 zte_npu / offloading_hw，
+          #      一改就会让"CPU 使用率"后面的 NPU Flows 整段消失。这里只改前端渲染文本。
           if "cmdc" in profile:
-              target_label = "zte/zx279132"
-              for path, old, new in (
-                  ("package/base-files/files/etc/openwrt_release",
-                   "DISTRIB_TARGET='%S'", "DISTRIB_TARGET='zte/zx279132'"),
-                  ("package/base-files/files/usr/lib/os-release",
-                   'OPENWRT_BOARD="%S"', 'OPENWRT_BOARD="zte/zx279132"'),
+              view = pathlib.Path(
+                  "feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/"
+                  "view/status/include/10_system.js"
+              )
+              if not view.exists():
+                  print("::error::找不到 10_system.js，luci feeds 未拉取")
+                  raise SystemExit(1)
+              js = view.read_text()
+              old_expr = "(L.isObject(boardinfo.release) ? boardinfo.release.target : '')"
+              new_expr = ("(L.isObject(boardinfo.release) && /hx5-fm1pro/i.test(boardinfo.board_name || '')"
+                          " ? 'zte/zx279132'"
+                          " : (L.isObject(boardinfo.release) ? boardinfo.release.target : ''))")
+              if old_expr not in js:
+                  print("::error::10_system.js 结构变化，找不到 Target Platform 表达式")
+                  raise SystemExit(1)
+              if "zte/zx279132" not in js:
+                  view.write_text(js.replace(old_expr, new_expr, 1))
+              print("10_system.js -> HX5 目标平台显示 zte/zx279132")
+              # 真正上报给 ubus 的 target 保持 zte/zx279133
+              for path, marker in (
+                  ("package/base-files/files/etc/openwrt_release", "DISTRIB_TARGET"),
+                  ("package/base-files/files/usr/lib/os-release", "OPENWRT_BOARD"),
               ):
-                  p = pathlib.Path(path)
-                  p.write_text(p.read_text().replace(old, new))
+                  txt = pathlib.Path(path).read_text()
+                  if "zx279132" in txt:
+                      print("::error::%s 被改成 zx279132，会关闭 NPU 统计" % path)
+                      raise SystemExit(1)
 
           # 3) 直接把 base-files 的 /etc/config/system 写成 Lucky，刷机后一开机就是该名字
           sysconf = pathlib.Path("package/base-files/files/etc/config/system")
@@ -108,15 +129,19 @@ jobs:
               )
               print("base-files config/system created with hostname Lucky")
 
-          print("patched hostname=Lucky dist=ZWRT target=" + target_label)
+          print("patched hostname=Lucky dist=ZWRT target_display=zte/zx279132 (HX5 only)")
           PY
 
           echo '== 外观改动校验 =='
           grep -n 'hostname' package/lean/default-settings/files/zzz-default-settings || true
           grep -n 'hostname' package/base-files/files/etc/config/system || true
           grep -n 'ZWRT' package/lean/default-settings/files/zzz-default-settings || true
+          echo '-- openwrt_release 必须保持 %S（不能写死 zx279132）--'
           grep -n 'DISTRIB_TARGET' package/base-files/files/etc/openwrt_release
-          grep -n 'OPENWRT_BOARD' package/base-files/files/usr/lib/os-release
+          echo '-- LuCI 概览目标平台渲染 --'
+          grep -n 'zx279132' \
+            feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js \
+            || echo '  (本轮机型不涉及，未打该补丁)'
 
           options=(
             CONFIG_TARGET_zte=y
@@ -333,5 +358,5 @@ jobs:
           EOF
           gh release create "zte-f7005mv3-hx5fm1pro-$version" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "ZWRT ZTE F7005MV3 + HX5-FM1Pro $version" \
+            --title "LEDE ZTE F7005MV3 + HX5-FM1Pro $version" \
             --notes-file "$RUNNER_TEMP/notes.md" ./*
